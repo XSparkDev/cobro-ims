@@ -15,7 +15,11 @@ import {
   mockInvoiceRepository,
   mockProductRepository,
   mockPurchaseOrderRepository,
+  mockQrCodeRepository,
+  mockQrRequestRepository,
   mockReceivingRepository,
+  mockReservationRepository,
+  mockStockRequestRepository,
   mockRoleRepository,
   mockSalesOrderRepository,
   mockStockAdjustmentRepository,
@@ -41,6 +45,10 @@ export const warehouseRepository = mockWarehouseRepository;
 export const roleRepository = mockRoleRepository;
 export const auditLogRepository = mockAuditLogRepository;
 export const productRepository = mockProductRepository;
+export const qrCodeRepository = mockQrCodeRepository;
+export const qrRequestRepository = mockQrRequestRepository;
+export const reservationRepository = mockReservationRepository;
+export const stockRequestRepository = mockStockRequestRepository;
 export const stockLedgerRepository = mockStockLedgerRepository;
 export const stockMovementRepository = mockStockMovementRepository;
 export const supplierRepository = mockSupplierRepository;

@@ -21,6 +21,9 @@ import type {
   PoStatus,
   Product,
   ProductBomLine,
+  ProductQrCode,
+  QrCodeRequest,
+  QrRequestStatus,
   PurchaseOrder,
   PurchaseOrderLine,
   Role,
@@ -30,6 +33,8 @@ import type {
   StockLedgerEntry,
   StockMovement,
   StockMovementType,
+  StockRequest,
+  StockReservation,
   Supplier,
   TransferStatus,
   User,
@@ -110,6 +115,75 @@ export interface ProductRepository {
   removeBomLine(lineId: string): Promise<void>;
 }
 
+/**
+ * One row per printed/requested label, never per product-type — see the
+ * doc comment on `ProductQrCode` in domain/inventory.ts for why. `code` is
+ * unique across every row this repository has ever created, enforced at
+ * generation time (see `generateBatch`), not just assumed.
+ */
+export interface QrCodeRepository {
+  /** Every code ever generated for a product, most recent first. */
+  listByProduct(productId: string): Promise<ProductQrCode[]>;
+  /** How many of that product's codes are still unscanned — the number Overview and the catalogue show. */
+  countAvailable(productId: string): Promise<number>;
+  /** Resolves a scanned/typed code back to its row, whatever its status. Null if the code was never generated here. */
+  getByCode(code: string): Promise<ProductQrCode | null>;
+  /**
+   * Creates `quantity` brand-new, individually unique rows for one product.
+   * Generation-time uniqueness (a fresh serial per row, checked against
+   * every code this repository already holds) IS the enforcement — not a
+   * side effect of it being unlikely to collide.
+   */
+  generateBatch(productId: string, quantity: number): Promise<ProductQrCode[]>;
+  /** Flips one code to 'used' - the duplicate-scan guard. Throws if it's already used or doesn't exist. */
+  markUsed(code: string): Promise<ProductQrCode>;
+  /** Flips a code back to 'available' - used when an over-scanned count is corrected via Remove 1. */
+  markAvailable(code: string): Promise<ProductQrCode>;
+}
+
+export interface CreateQrRequestInput {
+  productId: string;
+  quantity: number;
+  note: string | null;
+  requestedBy: string;
+}
+
+/**
+ * The queue between "I need labels" and "here are your labels" - see
+ * `QrCodeRequest` in domain/inventory.ts. Deliberately separate from
+ * QrCodeRepository: asking for codes and minting them are different acts by
+ * different people, and collapsing them would lose the only record of who
+ * needed what.
+ */
+export interface QrRequestRepository {
+  /** Newest first. `status` filters; omit for everything. */
+  list(status?: QrRequestStatus): Promise<QrCodeRequest[]>;
+  create(input: CreateQrRequestInput): Promise<QrCodeRequest>;
+  /** Marks a request done and records how many were actually made. */
+  fulfill(requestId: string, handledBy: string, fulfilledQuantity: number): Promise<QrCodeRequest>;
+  decline(requestId: string, handledBy: string): Promise<QrCodeRequest>;
+}
+
+export interface CreateStockRequestInput {
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  note: string | null;
+  requestedBy: string;
+}
+
+/**
+ * "We need stock that isn't here" - see `StockRequest` in
+ * domain/inventory.ts. Same queue shape as QrRequestRepository, and
+ * separate from it for the same reason: they are answered by different
+ * actions (print labels vs get stock in).
+ */
+export interface StockRequestRepository {
+  list(status?: QrRequestStatus): Promise<StockRequest[]>;
+  create(input: CreateStockRequestInput): Promise<StockRequest>;
+  resolve(requestId: string, handledBy: string, status: 'fulfilled' | 'declined'): Promise<StockRequest>;
+}
+
 export interface StockLedgerRepository {
   listAll(): Promise<StockLedgerEntry[]>;
   listByWarehouse(warehouseId: string): Promise<StockLedgerEntry[]>;
@@ -122,6 +196,32 @@ export interface StockLedgerRepository {
    * reserved above on-hand or below zero.
    */
   adjustReserved(productId: string, warehouseId: string, delta: number): Promise<StockLedgerEntry>;
+}
+
+export interface CreateReservationInput {
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  customerId: string | null;
+  reservedForName: string;
+  note: string | null;
+  createdBy: string;
+}
+
+/**
+ * Manual stock holds - see `StockReservation` in domain/inventory.ts.
+ *
+ * `create` and `release` each move the ledger's `quantityReserved` in the
+ * same call that writes the row, so the two can't drift: there is no state
+ * in which a hold exists but the ledger doesn't know about it. That also
+ * means `create` inherits `adjustReserved`'s guard and throws rather than
+ * over-reserving stock that isn't there.
+ */
+export interface ReservationRepository {
+  /** Open (unreleased) holds for one product+warehouse, newest first. */
+  listOpen(productId: string, warehouseId: string): Promise<StockReservation[]>;
+  create(input: CreateReservationInput): Promise<StockReservation>;
+  release(reservationId: string): Promise<StockReservation>;
 }
 
 export interface RecordMovementInput {

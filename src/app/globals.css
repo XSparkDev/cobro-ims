@@ -48,6 +48,14 @@
   --neutral-soft: rgba(255, 255, 255, 0.05);
   --card-shadow: 0 40px 80px -32px rgba(0, 0, 0, 0.7);
   --success: #ee983c;
+  /* The success-toast palette: a soft, low-saturation green, deliberately
+     quieter than --accent so "that worked" never competes with the primary
+     action for attention. Three tokens rather than one because the same
+     green cannot serve as fill, border and text at a readable contrast on
+     both themes - the same reason --danger and --danger-text are split. */
+  --success-soft-bg: #16241c;
+  --success-soft-border: rgba(34, 197, 94, 0.45);
+  --success-soft-text: #b9dcc6;
 
   /* Standard height for every single-line form control (input, select) across the
      app — Tailwind's `h-9` (2.25rem) resolves to this same value, and every control
@@ -103,6 +111,11 @@
   --neutral-soft: rgba(20, 22, 24, 0.06);
   --card-shadow: 0 24px 48px -28px rgba(20, 22, 24, 0.18);
   --success: #9c5707;
+  /* Light mode's own soft green - a pale wash with a dark green text, since
+     the dark theme's #b9dcc6 on #16241c inverts to unreadable here. */
+  --success-soft-bg: #eef7f0;
+  --success-soft-border: rgba(21, 128, 61, 0.32);
+  --success-soft-text: #15803d;
 }
 
 @theme inline {
@@ -122,6 +135,9 @@
   --color-danger: var(--danger);
   --color-danger-text: var(--danger-text);
   --color-neutral-soft: var(--neutral-soft);
+  --color-success-soft-bg: var(--success-soft-bg);
+  --color-success-soft-border: var(--success-soft-border);
+  --color-success-soft-text: var(--success-soft-text);
 
   --font-display: var(--font-unbounded);
   --font-body: var(--font-manrope);
@@ -157,6 +173,7 @@ body {
   * {
     border-color: var(--border);
   }
+
 }
 
 /* Cobro's supplied artwork is black on transparent. It has to be inverted to
@@ -209,6 +226,68 @@ select {
   background-repeat: no-repeat;
   background-position: right 0.75rem center;
   background-size: 16px 16px;
+}
+
+/*
+  Touch targets.
+
+  Below 992px - the same width at which the sidebar becomes a drawer and
+  useIsMobile flips - every control gets a 44px minimum height and a proper
+  hit area. This app was laid out for a mouse: several controls are 20-36px
+  tall (the Reserved figure is `px-1.5 py-0.5`, the catalogue's QR is bare
+  text, dialog ✕ buttons are `px-2 py-1`, and every <select> is pinned to
+  the 36px --control-height above), which a cursor hits exactly and a
+  fingertip does not. On a phone those read as "the button doesn't work" -
+  the tap lands a few pixels off and nothing happens, with no feedback to
+  explain why.
+
+  44px is Apple's and Google's published minimum, and it is a floor, not a
+  size: `min-height` only ever grows a control that was already too small,
+  so anything comfortable is untouched. Inline links inside prose are
+  deliberately excluded - a paragraph shouldn't gain 44px line boxes.
+
+  DELIBERATELY UNLAYERED, and placed after the `select` rule above rather
+  than in `@layer base` with the other resets. Same trap as the
+  `border-color` reset documented earlier in this file, in reverse: that
+  `select { min-height: var(--control-height) }` is itself unlayered, so it
+  beats ANY rule inside a layer regardless of specificity or media query.
+  A layered version of this block raised every button on the page and left
+  the three selects at 36px - which is exactly how it was first written,
+  and exactly what the measurement caught.
+
+  `touch-action: manipulation` removes the ~300ms double-tap-to-zoom wait
+  some mobile browsers still apply, which makes a tap that DID register
+  feel like one that didn't.
+*/
+@media (max-width: 991.98px) {
+  button,
+  select,
+  [role='button'],
+  input[type='button'],
+  input[type='submit'],
+  a[class*='rounded-lg'],
+  a[class*='rounded-xl'],
+  /* The nav drawer's ☰, its ✕ and its backdrop are <label>s, not buttons -
+     the drawer is CSS-only, driven by a hidden checkbox (see
+     dashboard/layout.tsx). They are tapped like buttons, so they are sized
+     like buttons. Scoped to labels that actually target a control, so the
+     ordinary field labels wrapping inputs are left alone. */
+  label[for] {
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+
+  /* Text inputs get the same floor - a 36px field is as awkward to tap into. */
+  input:not([type='checkbox']):not([type='radio']) {
+    min-height: 44px;
+  }
+
+  /* Checkboxes are their own case: grow the box itself rather than its line. */
+  input[type='checkbox'] {
+    min-width: 20px;
+    min-height: 20px;
+    touch-action: manipulation;
+  }
 }
 
 /* The arrow above is a data: URL, so its stroke colour can't read a var() —

@@ -228,6 +228,121 @@ export interface AuditLogEntry {
   after: unknown;
 }
 
+/**
+ * One physical label. Every row is a distinct, never-reused code — even for
+ * two units of the exact same product/SKU — which is what makes "how many
+ * of this product are actually labelled and ready to scan" a real, countable
+ * fact rather than an assumption. `code` is the string encoded into the
+ * printed QR symbol.
+ *
+ * Lifecycle: 'available' from the moment it's generated (batch-created by
+ * generateBatch, whether an admin printed it from Product labels or an
+ * operator raised a Request QR) until a scan resolves it — at that instant
+ * it flips to 'used' (see scan/actions.ts). That flip IS the app's
+ * duplicate-scan guard for these codes: scanning the same sticker a second
+ * time finds it already 'used' and is refused, rather than silently
+ * counting the same physical unit twice.
+ */
+export type ProductQrCodeStatus = 'available' | 'used';
+
+export interface ProductQrCode {
+  id: UUID;
+  productId: UUID;
+  /** The unique payload encoded in the QR symbol. Never repeats, even across two codes for the same product. */
+  code: string;
+  status: ProductQrCodeStatus;
+  createdAt: ISODateTime;
+  usedAt: ISODateTime | null;
+}
+
+/**
+ * Someone asking for QR labels to be made for a product, from Overview's
+ * "Request QR" button.
+ *
+ * This is a request, not a generation: the requester is a clerk who has run
+ * out of stickers, and the person who actually generates and prints them is
+ * an admin on the Product catalogue. Recording the ask as its own row is
+ * what makes that handoff real - without it, "request" would just be a
+ * politer word for the same generate call, and nobody would ever be told
+ * which product someone needed labels for.
+ *
+ * `fulfilledQuantity` is recorded separately from the requested `quantity`
+ * because the admin decides how many to actually make; they can differ.
+ */
+export type QrRequestStatus = 'pending' | 'fulfilled' | 'declined';
+
+export interface QrCodeRequest {
+  id: UUID;
+  productId: UUID;
+  quantity: number;
+  note: string | null;
+  status: QrRequestStatus;
+  requestedBy: UUID;
+  requestedAt: ISODateTime;
+  handledBy: UUID | null;
+  handledAt: ISODateTime | null;
+  fulfilledQuantity: number | null;
+}
+
+/**
+ * Someone asking for stock that isn't there to hold.
+ *
+ * The Inventory manager's Reserve button can only hold what is actually
+ * free. When nothing is free it becomes "Request" instead, and this is what
+ * that writes: a named quantity of a product at a store that somebody needs
+ * and the shelf cannot currently supply. An admin sees the queue and either
+ * gets the stock in or turns the request down.
+ *
+ * Deliberately NOT a reservation with a negative balance, and not a
+ * requisition either: a reservation would have to lie to the ledger about
+ * stock that doesn't exist, and a requisition is a heavier document with
+ * its own approve/issue/dispatch lifecycle. This is the lightweight "we
+ * need more of this" signal that sits before either of those.
+ */
+export interface StockRequest {
+  id: UUID;
+  productId: UUID;
+  warehouseId: UUID;
+  quantity: number;
+  note: string | null;
+  status: QrRequestStatus;
+  requestedBy: UUID;
+  requestedAt: ISODateTime;
+  handledBy: UUID | null;
+  handledAt: ISODateTime | null;
+}
+
+/**
+ * A hold placed on stock by hand, from the Store table's Reserve button -
+ * as opposed to the holds a confirmed requisition places automatically
+ * (those live on the sales order itself; see SalesOrderRepository).
+ *
+ * Both kinds move the SAME `quantityReserved` figure on the ledger via
+ * `adjustReserved`, so "reserved" stays one number that means one thing:
+ * physically on the shelf, already promised, don't issue it to anyone else.
+ * What this type adds is the answer to "promised to whom?" for holds that
+ * never went through a requisition - a department, optionally a named
+ * person, and a note.
+ *
+ * `releasedAt` rather than deletion: a released hold is history worth
+ * keeping (who held what, and until when), and the ledger figure is
+ * adjusted back down at the same moment it is set.
+ */
+export interface StockReservation {
+  id: UUID;
+  productId: UUID;
+  warehouseId: UUID;
+  quantity: number;
+  /** The department the stock is promised to. Null for a hold recorded against a free-text name only. */
+  customerId: UUID | null;
+  /** Who it's for, as displayed: the department's name, or a person/crew typed in at reserve time. */
+  reservedForName: string;
+  note: string | null;
+  createdBy: UUID;
+  createdAt: ISODateTime;
+  releasedAt: ISODateTime | null;
+}
+
 /** Convenience shape for UI: a stock ledger row joined with its product/warehouse. */
 export interface StockLedgerView extends StockLedgerEntry {
   product: Product;

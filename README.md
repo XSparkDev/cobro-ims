@@ -5,8 +5,10 @@ develops, and supports it. This README is the single "read this first" document 
 anyone (or any future session picking this project back up) to understand what exists, why, and what's
 still open, without re-reading the whole commit history.
 
-Current version: **see `package.json`** (also shown live on the login page footer). Full version history
-in [`CHANGELOG.md`](CHANGELOG.md).
+Current version: **see `package.json`**, shown live as a small badge in the bottom-right corner of every
+page (login included). The version **auto-increments on every commit** — a tracked git pre-commit hook
+bumps the patch number and writes it into `src/generated/version.ts`, so the number on screen and the
+number in `package.json` can never drift. See §5.2. Full version history in [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -99,11 +101,17 @@ the resulting numbers hand-checked):
 | | Barcode/QR scanning — USB scanner (lookup, receiving, transfers, sales, catalogue) | ✅ |
 | | Barcode/QR scanning — browser camera, same five touchpoints | ✅ |
 | | Product labels (print-ready sheets, with real scannable QR) | ✅ |
+| | **Unique per-unit QR codes** — one never-reused code per physical item, with a duplicate-scan guard | ✅ |
+| | **Scan-to-count** on Overview — scan to identify, keep scanning to count, then post | ✅ |
+| | **QR requests** — floor staff ask for labels, admin generates from the catalogue | ✅ |
 | | Rendered Code 128 linear barcode symbol | Not started — see §7 |
+| Stock holds & shortfalls | Manual stock reservations (hold for a department/person, with a per-holder breakdown and release) | ✅ |
+| | Stock requests — raised where nothing is free to reserve, queued for an admin | ✅ |
 | Phase 6 — User Management, Security, Audit Trail | RBAC enforcement (real, 4 demo roles) + audit log | ✅ |
 | | DB-level audit log immutability trigger | ⏳ written, not applied (no live DB) |
 | | 2FA gate on the most sensitive action (approve/reject adjustments) | ✅ |
 | Responsive / mobile | Full browser functionality down to a 375px viewport | ✅ |
+| | Phone-specific layouts: inline scanner (no modal), full-screen counting, card-based Inventory manager, 44px touch targets | ✅ |
 | Authentication | Real Supabase Auth | **Deferred by explicit direction**, not oversight |
 | Core Data | Live Supabase project | **Deferred by explicit direction** — see §4 |
 | Testing, Training, UAT, Production | — | Not started |
@@ -208,6 +216,31 @@ Primary submit buttons (Post receipt, Save as draft, Create order, etc.) also st
 they're standalone full-width actions on their own row, not one of several controls that need to align
 with each other, so there's nothing for them to be inconsistent with.
 
+**Below 992px that 36px standard is overridden by a 44px touch-target floor** (`globals.css`). The app was
+laid out for a mouse, and several controls — the Reserved figure, dialog ✕ buttons, the catalogue's QR
+action — were 20–36px: sizes a cursor hits exactly and a fingertip misses, which on a phone reads as "the
+button doesn't work" rather than "you missed". 44px is Apple's and Google's published minimum and is applied
+as `min-height`, so it only ever grows a control that was too small. `touch-action: manipulation` goes with
+it, removing the ~300ms double-tap-to-zoom delay that makes a tap which *did* register feel like one that
+didn't.
+
+That rule is deliberately **un-layered** and placed after the `select` rule it has to beat — the same CSS
+Cascade Layers trap documented in `globals.css` for the `border-color` reset, in reverse. A layered version
+raised every button on the page and left every `<select>` at 36px.
+
+### 5.2 Versioning: auto-increment on every commit
+
+`package.json`'s patch version bumps on every commit, and the same value is written into
+`src/generated/version.ts`, which `src/components/version-badge.tsx` renders in the corner of every page.
+
+- `scripts/bump-version.mjs` does the bump and rewrites the generated file. Dependency-free — no husky, no
+  simple-git-hooks; the requirement was local git-based incrementing, so a plain hook plus one small script
+  *is* the implementation, not a workaround for one.
+- `githooks/pre-commit` runs it and `git add`s both files, so the bump lands in the same commit.
+- Hooks live in a tracked `githooks/` directory rather than `.git/hooks/` (which git never commits), and
+  `npm install` points git at it via the `prepare` script — the same convention husky uses, minus the
+  dependency.
+
 ---
 
 ## 6. How the app is put together
@@ -241,6 +274,26 @@ as pure, unit-testable functions with zero I/O.
 change, handled by `adjustReserved`, distinct from `applyMovement`. Only dispatch posts the real outbound
 movement and releases the reservation.
 
+**Manual holds share that one figure.** A hold placed by hand from the Inventory manager (`StockReservation`)
+moves the same `quantity_reserved` through the same `adjustReserved`, so "reserved" stays one number meaning
+one thing: physically on the shelf, already promised, don't issue it to anyone else. What the row adds is the
+answer to *promised to whom* for holds that never went through a requisition. The repository moves the ledger
+in the same call that writes the row, so there is no state where a hold exists that the ledger doesn't know
+about — and creating one inherits `adjustReserved`'s guard rather than over-reserving stock that isn't there.
+
+**A QR code is one physical item, not one product.** `ProductQrCode` is a row per label, with a code that is
+unique across every row ever created — even between two labels for the same SKU. Uniqueness is *enforced at
+generation* (a fresh serial per row, checked against every code already held), not assumed from improbability.
+The lifecycle is what makes counting trustworthy: a code is `available` until a scan resolves it, at which
+instant it flips to `used`. That flip **is** the duplicate-scan guard — scanning the same sticker twice finds
+it already used and is refused, rather than silently counting the same unit twice. "Remove 1" releases the
+exact code it removed back to `available`.
+
+**Two request queues, deliberately not one.** `QrCodeRequest` ("we're out of labels") and `StockRequest`
+("the shelf is empty") are separate entities because they're answered by different actions — printing labels
+vs. raising a purchase order or transfer. Both are lightweight asks that touch no ledger; both surface to an
+admin on the Product catalogue.
+
 **Every mutating Server Action re-checks the session itself** (`getSession()` at the top of each action) —
 Server Functions in Next.js are reachable via direct POST requests, not just through the rendered UI, so
 "the page was behind a login redirect" is not sufficient authorization on its own.
@@ -256,10 +309,16 @@ applied (see `supabase/migrations/20260816100000_audit_log_immutability.sql`).
 
 ## 7. What each module actually does
 
-- **Product catalogue** (`/dashboard/products`) — list + add SKUs, unit of measure, barcode, reorder
-  point/quantity. Also hosts **bulk data import templates** — downloadable CSVs for product master data and
-  opening stock (§6 below), matching the real domain fields exactly. The upload/import screen itself isn't
-  built yet — see §11.
+- **Product catalogue** (`/dashboard/products`) — **admin-only** (`manage_catalogue`; the page redirects
+  anyone else, and the nav link is hidden from them). List + add SKUs, unit of measure, reorder
+  point/quantity, plus per-product **available units**, a **stock-health percentage** (units on hand as a
+  percentage of the reorder point — the only threshold Cobro actually records, so the only one it can
+  honestly be measured against), and the **QR generator**. Also the landing place for both request queues:
+  pending **QR requests** (generate and close in one step) and pending **stock requests** (mark as sorted or
+  decline). Still hosts the **bulk data import templates** — downloadable CSVs for product master data and
+  opening stock, matching the real domain fields exactly; the upload/import screen itself isn't built — §11.
+  The **Barcode field was removed from "Add a product"**: a hand-typed code can't be unique per physical
+  unit the way a generated one is, so a product is created bare and gets its scannable codes afterwards.
 - **Bill of materials** (`/dashboard/bom`) — flat parent → component BOM management (add/remove
   components with a quantity-per-unit) plus a BOM explosion calculator: given a build quantity, total
   component requirements. Nested/multi-level BOM is still an open decision (§9.3); this is the flat model.
@@ -289,8 +348,30 @@ applied (see `supabase/migrations/20260816100000_audit_log_immutability.sql`).
   sales. Kept rather than deleted in case Cobro's real business (they do sell concrete externally) ever
   needs a genuine customer-billing module — that would be a new, separate decision, not this one.
 - **Dashboard overview** (`/dashboard`) — live KPIs (SKUs tracked, total stock value, below-reorder-point
-  count) and the multi-warehouse stock ledger table, plus a generic "record a movement" form that exercises
-  the engine directly (the original proof-of-concept before the dedicated workflow pages existed).
+  count), the **scan-to-count** panel, and the **Inventory manager** table (the multi-warehouse stock
+  ledger). Each row carries three actions:
+  - **Reserve** — hold some of it for a department or person. The dialog loads the row's real figures first
+    and shows On hand / Already held / **Free to hold**, capping the quantity at what's actually free, so
+    promising stock that's already promised isn't reachable rather than merely rejected. On a phone the
+    "who is it for" picker is dropped and the hold is recorded in the name of whoever placed it.
+  - **Request** — the same button when nothing is free to hold. Offering "Reserve" on an empty shelf is
+    offering an action that can only be refused; the operator's real intent there is "we need more of this",
+    so it asks how many and queues a stock request for an admin.
+  - **Scan to use (n)** — puts one of that product's spare QR codes on screen, big and on a white plate, to
+    be scanned straight off the monitor with a phone. One code at a time with Previous / Next and a "3 of 10"
+    position: a camera pointed at a grid of symbols locks onto whichever it finds first, and since every scan
+    consumes a different code, *which one did it just take* has to be answerable by looking.
+  - Tapping the **Reserved** figure still opens the full breakdown — every requisition and manual hold
+    against that row, who holds it, how much, when, and (for manual holds) a Release action.
+- **Scan to count** (on Overview) — the receiving workflow proper. Scan a code to identify the product, then
+  keep scanning to count: each further scan of a *different* code for that item adds one. Quantity is not
+  typeable — the count comes from the scanner, which is the whole point of standing at the bench with one.
+  A **"3 of 10" progress readout** counts against the pool of codes that existed when counting began, with
+  the remainder spelled out in the product's own unit, and **posting short opens a confirmation** naming
+  what's missing ("Expecting 10 bag, 8 scanned — 2 missing") rather than burying exactly the fact the count
+  was taken to surface. "Remove 1" walks back an over-scan, showing each scan's **actual barcode** so the
+  right one can be picked. Works with a USB scanner, the camera, or typing; on a phone the panel is inline
+  page content and counting takes over the full screen (see below).
 - **Dashboards & reports** (`/dashboard/reports`) — fourteen: stock valuation, low stock, warehouse
   summary, dormant stock, requisition summary, department summary, pick list, purchase order summary,
   supplier summary, open purchase orders, stock movement history, receiving history, movement type totals,
@@ -303,12 +384,23 @@ applied (see `supabase/migrations/20260816100000_audit_log_immutability.sql`).
   input, submitting a plain form on Enter — no client JS needed) and the **browser camera** on phones and
   tablets.
 - **Scanning at the operational touchpoints** — the same camera-or-USB scan-to-identify pattern is wired
-  into **Goods receiving**, **Transfers**, and **Sales & dispatch** (scan to select the product on the
-  existing form), and into the **Product catalogue** (scan to fill the Barcode field on a new product).
-  A scan only ever *identifies* an item — it posts nothing and bypasses no permission, validation, or stock
-  check. Everything after identification is the existing workflow, unchanged.
-- **Product labels** (`/dashboard/labels`) — pick a product and copy count, get a print-ready sheet with
-  SKU, name, the barcode number in large text, and a **real scannable QR code** per label. The QR comes
+  into **Goods receiving**, **Transfers**, and **Requisitions** (scan to select the product on the existing
+  form). A scan there only ever *identifies* an item — it posts nothing and bypasses no permission,
+  validation, or stock check. Everything after identification is the existing workflow, unchanged. (Overview's
+  scan-to-count is the one place a scan also *consumes* a per-unit code — see §6.)
+- **QR codes: view, request, generate** — three buttons say "QR" and do three different things, split by who
+  may do them:
+  - **View** (Overview, "Scan to use") — shows codes that already exist. Makes nothing.
+  - **Request QR** (Overview, for anyone without `manage_catalogue`) — asks *which* product and how many,
+    then lodges a request. It doesn't assume the product currently selected in the movement form: noticing
+    you're low on cement labels while posting a movement for rebar is the normal case, and filing the request
+    against the wrong item is a mistake nobody catches until the labels arrive. Confirms with a green toast.
+  - **Generate** (Product catalogue, admin-only) — the only thing in the app that mints codes.
+- **Product labels** (`/dashboard/labels`) — **admin-only**, sitting directly under Product catalogue in the
+  nav as its continuation. Pick a product and copy count, get a print-ready sheet with SKU, name, the code
+  number, and a **real scannable QR code** per label — every label a distinct, never-reused code (§6), not the
+  same code printed N times. Visiting tops the pool up to what was asked for rather than always minting a
+  fresh batch, so asking for 5 more when 10 unscanned codes already exist hands back those 10. The QR comes
   from the `qrcode` package and was verified by round-trip (encode → decode back to the identical string),
   not just visually. A rendered **Code 128** linear symbol is still deliberately not built — its
   checksum/subset rules are easy to get subtly wrong, and a wrong symbol would look legitimate while
@@ -345,8 +437,16 @@ correct — with the resulting quantities/costs/VAT amounts hand-verified agains
 | Barcode/QR scanning — USB scanner + browser camera, at five touchpoints | Real logic and UI |
 | QR code generation on product labels | **Real** — `qrcode` package, verified by encode→decode round-trip |
 | Product labels (print-ready sheets) | Real logic and UI |
+| Unique per-unit QR codes + duplicate-scan guard | **Real** — uniqueness enforced at generation, not assumed; a used code is refused on re-scan |
+| Scan-to-count (progress against pool, shortfall confirmation, per-code Remove 1) | Real logic and UI |
+| Manual stock reservations (hold, per-holder breakdown, release) | Real logic and UI, moving the same ledger figure requisitions do |
+| QR requests / stock requests (raise → admin queue → resolve) | Real logic and UI. Fulfilling a stock request **doesn't move stock** — getting it in is a PO or transfer, so the actions are honestly "Mark as sorted" / "Decline" |
+| Admin-only Product catalogue + Product labels | **Real** — server-side redirect on the pages themselves, nav link hidden as a convenience only |
+| Version badge + per-commit auto-increment | Real — tracked git hook, no external service (§5.2) |
 | Bill of materials (flat, + explosion calculator) | Real logic and UI |
-| Responsive / mobile (drawer nav below 992px, 375px minimum) | Real — verified at 375/768/960/991/992/1280 |
+| Responsive / mobile (drawer nav below 992px, 375px minimum) | Real — verified at 375/768/900/960/991/992/1280 |
+| Phone layouts: inline scanner, full-screen counting, card-based Inventory manager, 44px touch targets | Real — tap targets measured (47 controls, none below 44px at 375px) |
+| Camera scanning over plain HTTP | **Not possible** — browsers only expose the camera API in a secure context. The UI detects this and offers typing instead of a dialog that can only fail (§7) |
 | Rendered Code 128 linear barcode symbol | Not started — unsafe to fake without a scanner to verify against |
 | 2FA for privileged users | **Real gate** on approving/rejecting adjustments (`/dashboard/security`) — mock enrollment, no real authenticator app |
 
@@ -387,6 +487,22 @@ the RFQ / SoW does not define them. Confirm with Cobro before further engineerin
 13. **Low-stock notification recipients.** The dashboard tile and the Low Stock report surface the
     condition; there's no push/email notification to a specific person or role. Who should be notified,
     and how?
+14. **Is one QR code per physical unit right for every product?** The per-unit model (§6) is exactly right
+    for discrete items — a bag of cement, a length of rebar, a block. It is a much odder fit for bulk
+    material measured by weight or volume: a "code per ton of 19mm aggregate" implies a physical unit that
+    doesn't exist on the yard. Cobro should confirm whether bulk SKUs stay on the older shared-barcode model
+    (still supported and still scannable), or get some batch/pallet-level unit instead. **Not resolved here** —
+    both models currently work side by side, which is the safe state to leave it in, not a decision.
+15. **Who fulfils a stock request, and how does it link to procurement?** A stock request today is a signal
+    with two outcomes — "Mark as sorted" or "Decline". It does not create a purchase order or a transfer, and
+    nothing links the request to whichever PO eventually satisfies it. Should it?
+16. **Expected-count semantics.** Scan-to-count measures progress against *the number of unscanned codes that
+    existed for that product when counting began*. That is the right target for "receive the labelled stock in
+    front of me", but it is not the same question as "does the shelf match the ledger" — a genuine stock take
+    would count against `quantity_on_hand` instead. Confirm which one Cobro actually needs, or whether both
+    are separate features.
+17. **Reserving on a phone records the hold in the operator's own name** (the department picker is dropped
+    there for space). Confirm that's the desired record, or whether a department must always be named.
 
 Full detail and rationale for each lives in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §5.
 
@@ -402,7 +518,12 @@ supabase/migrations/            Postgres schema, schema-as-code, not yet applied
   20260815140000_...sql           Phase 4: invoices, invoice_payments
   20260816100000_...sql           Phase 6: audit_log immutability trigger (rejects UPDATE/DELETE)
 
+githooks/pre-commit             Tracked git hook: bumps the version and stages it, every commit (§5.2)
+scripts/bump-version.mjs        The bump itself — package.json + src/generated/version.ts, no dependencies
+src/generated/version.ts        Auto-generated, do not hand-edit. The number the version badge renders
+
 src/lib/domain/inventory.ts     TypeScript types mirroring the schema, by hand, kept in sync manually
+                                 (now also ProductQrCode, QrCodeRequest, StockRequest, StockReservation)
 src/lib/permissions.ts          RBAC: Permission type, ROLE_PERMISSIONS matrix, hasPermission/requirePermission
 src/lib/data/
   repositories.ts                 Repository INTERFACES — the seam every service/page depends on
@@ -416,8 +537,17 @@ src/lib/services/
                                     summaries, invoice ageing, movement history) — pure, fetch-then-build
   qrcode.ts                        Server-side QR symbol generation (PNG data URL) for product labels
 src/components/export-csv-button.tsx   Reusable client-side CSV export, used by every report table
+src/components/version-badge.tsx       The corner build marker, mounted once in the root layout
 src/components/scanner/camera-scanner.tsx  Reusable browser-camera QR scanner (jsqr, dynamically
                                     imported). Identifies a code and hands it back — never posts
+src/lib/ui/
+  use-is-mobile.ts                 "Is this a small screen?" — 992px, the SAME breakpoint the sidebar
+                                    drawer uses, so the two can never disagree about one screen
+  use-camera-available.ts          Whether a camera can be opened at all (false over plain http, where
+                                    the browser doesn't expose the API) — see §7
+  scan-autostart.ts                The "open the scanner automatically on Overview" preference
+  beep.ts                          Shared scan-feedback tone
+  form-control-classes.ts          The shared inputClass/selectClass behind the 36px standard (§5.1)
 src/lib/auth.ts                 Mock session/auth — replaced wholesale in the real Authentication phase
 src/lib/demo-credentials.ts     The 4 demo logins (kept separate so a 'use client' component can safely
                                  import it without pulling next/headers into the client bundle)
@@ -430,8 +560,16 @@ src/app/
   dashboard/
     layout.tsx                      Sidebar nav + session gate for every /dashboard/* route.
                                      Static sidebar from 992px, CSS-only off-canvas drawer below
-    page.tsx                        Overview: KPIs, stock ledger, generic "record a movement" demo
-    products/                       Product catalogue + bulk data import template downloads
+    page.tsx                        Overview: KPIs, scan-to-count panel, Inventory manager table
+    scan-movement.tsx               Scan-to-count: identify -> count -> post. Modal on desktop, inline
+                                     panel + full-screen counting page on a phone
+    reserve-cell.tsx                Reserve / Request (one control, chosen by what's free to hold)
+    reserved-cell.tsx               The Reserved figure's click-through: every holder, with Release
+    qr-view-cell.tsx                "Scan to use" — spare codes on screen, one at a time
+    request-qr-button.tsx           Request QR (asks which product; green confirmation toast)
+    reserve-actions.ts              Reserve / release / request stock + the admin's stock-request queue
+    labels/actions.ts               View / request / generate QR codes — three jobs, three permissions
+    products/                       Product catalogue + import templates + QR generator + both queues
     bom/                             Bill of materials (flat) + explosion calculator
     receiving/                      Ad-hoc GRN quick-receive
     purchase-orders/                Full PO lifecycle: draft → issue → receive
@@ -465,8 +603,8 @@ CHANGELOG.md                    Version-by-version build history (semver, pre-1.
 4. **Accounting integration:** explicitly deferred by client decision — do not build ahead of a future,
    separate go-ahead, once a platform is chosen (§9.5).
 5. **Last of Phase 5:** a rendered Code 128 linear barcode symbol for labels — needs a physical scanner
-   on hand to verify the encoder against before it's safe to ship. Reports (14 of "15+"), QR generation,
-   and camera + USB scanning are all done.
+   on hand to verify the encoder against before it's safe to ship. Reports (14 of "15+"), QR generation
+   (now unique per unit), scan-to-count, and camera + USB scanning are all done.
 6. **Inventory data import.** Cobro doesn't have a complete digital inventory list yet. **Templates now
    exist and are downloadable from `/dashboard/products`** — a product master-data CSV and an opening-stock
    CSV (quantity + cost per warehouse), each matching the real domain fields exactly, plus a plain-language
@@ -476,4 +614,10 @@ CHANGELOG.md                    Version-by-version build history (semver, pre-1.
    duplicates, and that every opening-stock SKU exists in the product file) before that data can self-load.
    Demo/dummy data must stay clearly separate from whatever Cobro's real import produces.
 7. **PDF/Excel report export.** Only CSV export exists today; the RFQ mentions PDF and Excel too.
-8. **Phase 8:** system testing, UAT, training materials, production cutover.
+8. **Resolve §9.14 (per-unit QR for bulk SKUs) before the first real label print run.** Both models work
+   side by side today, so nothing is blocked — but printing thousands of per-unit codes for a material sold
+   by the ton is expensive to undo.
+9. **Serve over HTTPS for any real phone testing.** Camera scanning is impossible in a non-secure context
+   (§7) — a plain-http LAN address will never show a camera, however correct the code is. `localhost` and any
+   https URL are fine.
+10. **Phase 8:** system testing, UAT, training materials, production cutover.

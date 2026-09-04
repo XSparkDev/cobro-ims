@@ -1,4 +1,6 @@
 import { warehouseRepository } from '@/lib/data';
+import { getSession } from '@/lib/auth';
+import { hasPermission } from '@/lib/permissions';
 import { ScanStation } from '@/app/dashboard/scan/scan-station';
 import { ScanHelp } from '@/app/dashboard/scan/scan-help';
 
@@ -14,7 +16,11 @@ export default async function ScanPage({
   searchParams: Promise<{ barcode?: string }>;
 }) {
   const { barcode } = await searchParams;
-  const warehouses = await warehouseRepository.list();
+  const [warehouses, session] = await Promise.all([warehouseRepository.list(), getSession()]);
+  // Unit cost: Admin-only (`manage_pricing`) - same permission PriceCell and
+  // the Overview's scan flow gate the field behind. See the doc comment on
+  // this prop in scan-station.tsx.
+  const canEditUnitCost = session ? await hasPermission(session, 'manage_pricing') : false;
 
   return (
     <div className="flex flex-col gap-6">
@@ -32,7 +38,7 @@ export default async function ScanPage({
         <ScanHelp />
       </div>
 
-      <ScanStation warehouses={warehouses} initialBarcode={barcode?.trim() ?? ''} />
+      <ScanStation warehouses={warehouses} initialBarcode={barcode?.trim() ?? ''} canEditUnitCost={canEditUnitCost} />
 
       <p className="text-[0.78rem] text-text-faint">
         Print scannable labels for any product on{' '}

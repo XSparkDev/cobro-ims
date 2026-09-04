@@ -20,12 +20,14 @@ import { getSession } from '@/lib/auth';
 import {
   customerRepository,
   productRepository,
+  reservationRepository,
   salesOrderRepository,
   userRepository,
   warehouseRepository,
 } from '@/lib/data';
 
 export interface ReservationHolder {
+  /** The requisition number, or "Manual hold" for a hold placed from the Store table's Reserve button. */
   orderNumber: string;
   departmentName: string;
   quantity: number;
@@ -33,6 +35,17 @@ export interface ReservationHolder {
   status: string;
   createdAt: string;
   confirmedAt: string | null;
+  /**
+   * Distinguishes the two kinds of hold that share the ledger's one
+   * `quantityReserved` figure: a confirmed requisition, or a manual
+   * reservation. Only manual ones can be released from this panel -
+   * a requisition's hold is released by dispatching or cancelling it,
+   * which is the Requisitions page's job, not this panel's.
+   */
+  kind: 'requisition' | 'manual';
+  /** Set only for manual holds - what releaseReservationAction needs. */
+  reservationId: string | null;
+  note: string | null;
 }
 
 export interface ReservationDetail {
@@ -76,12 +89,13 @@ export async function getReservationDetailAction(
   const session = await getSession();
   if (!session) return empty('Your session has expired. Please sign in again.');
 
-  const [product, warehouse, orders, customers, users] = await Promise.all([
+  const [product, warehouse, orders, customers, users, manualHolds] = await Promise.all([
     productRepository.getById(productId),
     warehouseRepository.getById(warehouseId),
     salesOrderRepository.list(),
     customerRepository.list(),
     userRepository.list(),
+    reservationRepository.listOpen(productId, warehouseId),
   ]);
 
   if (!product) return empty('That product could not be found.');
@@ -93,7 +107,7 @@ export async function getReservationDetailAction(
   // 'confirmed' is the only status that holds a reservation: draft reserves
   // nothing, and dispatched/cancelled have already released it (see the
   // order-flow note on SalesOrderRepository).
-  const holders: ReservationHolder[] = orders
+  const requisitionHolders: ReservationHolder[] = orders
     .filter(
       (o) =>
         o.productId === productId &&
@@ -108,8 +122,30 @@ export async function getReservationDetailAction(
       status: o.status,
       createdAt: o.createdAt,
       confirmedAt: o.confirmedAt,
-    }))
-    .sort((a, b) => b.quantity - a.quantity);
+      kind: 'requisition' as const,
+      reservationId: null,
+      note: null,
+    }));
+
+  // Manual holds sit in the same list as requisition holds rather than a
+  // separate section: from the floor's point of view they answer the same
+  // question ("who is this promised to?"), and splitting them would mean
+  // reading two lists to work out whether any one department's stock is
+  // spoken for twice.
+  const manualHolders: ReservationHolder[] = manualHolds.map((r) => ({
+    orderNumber: 'Manual hold',
+    departmentName: r.reservedForName,
+    quantity: r.quantity,
+    requestedByName: userById.get(r.createdBy)?.fullName ?? 'Unknown user',
+    status: 'reserved',
+    createdAt: r.createdAt,
+    confirmedAt: r.createdAt,
+    kind: 'manual' as const,
+    reservationId: r.id,
+    note: r.note,
+  }));
+
+  const holders = [...requisitionHolders, ...manualHolders].sort((a, b) => b.quantity - a.quantity);
 
   const attributed = holders.reduce((sum, h) => sum + h.quantity, 0);
 

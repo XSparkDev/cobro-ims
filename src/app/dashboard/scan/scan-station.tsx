@@ -46,9 +46,17 @@ const DUPLICATE_GUARD_MS = 250;
 export function ScanStation({
   warehouses,
   initialBarcode,
+  canEditUnitCost,
 }: {
   warehouses: Warehouse[];
   initialBarcode: string;
+  /**
+   * `manage_pricing` - Admin only. Presentation only: postScanAction
+   * re-checks this itself before trusting a submitted unit cost, so a
+   * forged request still gets refused server-side regardless of what this
+   * prop says.
+   */
+  canEditUnitCost: boolean;
 }) {
   const [mode, setMode] = useState<Mode>('lookup');
   const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id ?? '');
@@ -306,18 +314,32 @@ export function ScanStation({
                 Unit cost (R)
                 {result?.needsUnitCost && <span className="ml-1.5 font-bold text-danger-text">required</span>}
               </span>
-              <input
-                ref={unitCostRef}
-                type="number"
-                min="0"
-                step="0.01"
-                value={unitCost}
-                onChange={(e) => setUnitCost(e.target.value)}
-                placeholder="use current WAC"
-                className={`${inputClass} w-44 ${
-                  result?.needsUnitCost ? 'border-danger focus:border-danger focus:ring-danger/25' : ''
-                }`}
-              />
+              {canEditUnitCost ? (
+                <input
+                  ref={unitCostRef}
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={unitCost}
+                  onChange={(e) => setUnitCost(e.target.value)}
+                  placeholder="use current WAC"
+                  className={`${inputClass} w-44 ${
+                    result?.needsUnitCost ? 'border-danger focus:border-danger focus:ring-danger/25' : ''
+                  }`}
+                />
+              ) : (
+                // Not a disabled <input> - see the identical choice (and
+                // why) on record-movement-form.tsx's own Unit cost field.
+                // postScanAction ignores this station's unitCost entirely
+                // for a caller without manage_pricing, so this is honest
+                // about that rather than inviting a value that won't be used.
+                <div
+                  title="Only an administrator can change unit cost"
+                  className={`${inputClass} flex w-44 items-center text-text-faint`}
+                >
+                  Uses current WAC
+                </div>
+              )}
             </label>
           )}
 

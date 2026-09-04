@@ -23,7 +23,6 @@ export async function createProductAction(
   const sku = String(formData.get('sku') ?? '').trim();
   const name = String(formData.get('name') ?? '').trim();
   const unitOfMeasure = String(formData.get('unitOfMeasure') ?? '').trim();
-  const barcode = String(formData.get('barcode') ?? '').trim();
   const reorderPointRaw = formData.get('reorderPoint');
   const reorderQuantityRaw = formData.get('reorderQuantity');
   const unitPriceRaw = String(formData.get('unitPrice') ?? '').trim();
@@ -37,7 +36,12 @@ export async function createProductAction(
       sku,
       name,
       unitOfMeasure,
-      barcode: barcode || null,
+      // No barcode field on this form anymore - a product is created bare
+      // and gets its scannable codes afterwards, generated (not typed) via
+      // the QR button on the catalogue row or Overview's Request QR. See
+      // ProductQrCode in domain/inventory.ts for why: a single hand-typed
+      // barcode can't be unique per physical unit the way a generated code is.
+      barcode: null,
       reorderPoint: reorderPointRaw ? Number(reorderPointRaw) : null,
       reorderQuantity: reorderQuantityRaw ? Number(reorderQuantityRaw) : null,
       unitPrice: unitPriceRaw === '' ? null : Number(unitPriceRaw),

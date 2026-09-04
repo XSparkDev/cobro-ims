@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { Unbounded, Manrope, JetBrains_Mono } from 'next/font/google';
 import { THEME_BOOTSTRAP_SCRIPT } from '@/lib/theme';
+import { VersionBadge } from '@/components/version-badge';
 import './globals.css';
 
 const unbounded = Unbounded({
@@ -44,7 +45,10 @@ export default function RootLayout({ children }: LayoutProps<'/'>) {
         */}
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP_SCRIPT }} />
       </head>
-      <body className="min-h-full flex flex-col bg-bg text-text">{children}</body>
+      <body className="min-h-full flex flex-col bg-bg text-text">
+        {children}
+        <VersionBadge />
+      </body>
     </html>
   );
 }

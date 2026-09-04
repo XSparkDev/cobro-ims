@@ -4,7 +4,7 @@ import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { getSession, destroySession } from '@/lib/auth';
 import { stockLedgerRepository, stockMovementRepository } from '@/lib/data';
-import { checkPermission, type Permission } from '@/lib/permissions';
+import { checkPermission, hasPermission, type Permission } from '@/lib/permissions';
 import { canSeeCosts } from '@/lib/costs';
 import type { StockMovementType } from '@/lib/domain/inventory';
 
@@ -84,11 +84,13 @@ export async function recordMovementAction(
   }
 
   /*
-    When the caller may not see costs, the unit cost field is withheld from
-    them entirely - so whatever arrived in the form is not a figure they
-    chose and must not be trusted. Taking it at face value posts receipts at
-    zero, which silently drags the location's weighted-average cost down and
-    corrupts stock valuation.
+    Setting unit cost is Admin-only (`manage_pricing`) - a narrower gate
+    than merely SEEING costs (`canSeeCosts`, below), which an admin can
+    switch on for every role independently. Whatever arrived in the form is
+    not a figure this caller is trusted to choose unless they hold
+    `manage_pricing`, so it is never taken at face value from anyone else -
+    taking it at face value would let any role scanning stock in silently
+    set the location's weighted-average cost, not just view it.
 
     Instead the movement inherits the location's existing WAC, which is the
     correct value for stock arriving at a price this user isn't permitted to
@@ -96,22 +98,27 @@ export async function recordMovementAction(
     guessing zero would be exactly the corruption above - so that case is
     refused and pointed at someone who can set the price.
   */
-  const costsVisible = await canSeeCosts(session);
+  const canEditUnitCost = await hasPermission(session, 'manage_pricing');
   let unitCost = unitCostRaw;
-  if (!costsVisible) {
+  if (!canEditUnitCost) {
     const existing = await stockLedgerRepository.get(productId, warehouseId);
     if (existing && existing.weightedAverageCost > 0) {
       unitCost = existing.weightedAverageCost;
     } else if (!OUTBOUND_TYPES.includes(movementType)) {
       return {
         error:
-          'This is the first stock of this item at this store, so it needs a unit cost - and prices are hidden for your role. Ask an administrator to record this receipt, or to make prices visible.',
+          'This is the first stock of this item at this store, so it needs a unit cost, and only an administrator can set one. Ask an administrator to record this receipt.',
         success: null,
       };
     } else {
       unitCost = existing?.weightedAverageCost ?? 0;
     }
   }
+
+  // Separate from the above: whether the SUCCESS MESSAGE below may quote
+  // the resulting WAC back to this caller. Viewing money and setting it are
+  // different permissions - see the doc comment on canSeeCosts.
+  const costsVisible = await canSeeCosts(session);
 
   const signedQuantity = OUTBOUND_TYPES.includes(movementType) ? -quantityRaw : quantityRaw;
 

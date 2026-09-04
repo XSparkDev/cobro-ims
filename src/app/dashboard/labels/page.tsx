@@ -1,7 +1,11 @@
-import { productRepository } from '@/lib/data';
+import { redirect } from 'next/navigation';
+import { productRepository, qrCodeRepository } from '@/lib/data';
+import { getSession } from '@/lib/auth';
+import { hasPermission } from '@/lib/permissions';
 import { PrintButton } from '@/app/dashboard/labels/print-button';
 import { generateQrDataUrl } from '@/lib/services/qrcode';
 import { inputClass, selectClass } from '@/lib/ui/form-control-classes';
+import type { ProductQrCode } from '@/lib/domain/inventory';
 
 const MAX_LABELS = 60;
 
@@ -10,22 +14,53 @@ export default async function LabelsPage({
 }: {
   searchParams: Promise<{ productId?: string; qty?: string }>;
 }) {
+  // Admin-only, same as Product catalogue itself - see the doc comment on
+  // NAV_ITEMS in dashboard/layout.tsx for why the two travel together.
+  // Everyone else has Overview's "Request QR" instead of this page.
+  const session = await getSession();
+  if (!session) redirect('/login');
+  if (!(await hasPermission(session, 'manage_catalogue'))) redirect('/dashboard');
+
   const { productId, qty } = await searchParams;
   const products = await productRepository.list();
   const sortedProducts = [...products].sort((a, b) => a.name.localeCompare(b.name));
 
   const selected = productId ? products.find((p) => p.id === productId) : null;
   const requestedQty = Math.min(Math.max(Number(qty) || 1, 1), MAX_LABELS);
-  const qrDataUrl = selected?.barcode ? await generateQrDataUrl(selected.barcode) : null;
+
+  /*
+    Every label printed from here is now a real, individually unique
+    ProductQrCode row - never the same code reprinted, even for the same
+    product (see the type's doc comment in domain/inventory.ts). Visiting
+    this page tops up the pool to cover what was asked for rather than
+    generating exactly `requestedQty` fresh ones every time: a second visit
+    for "5 more" after an earlier batch of 10 still-unscanned codes should
+    hand back those 10 first, not silently print another 5 nobody asked to
+    duplicate. Only the shortfall, if any, is newly generated.
+  */
+  let labelCodes: ProductQrCode[] = [];
+  if (selected) {
+    const existing = await qrCodeRepository.listByProduct(selected.id);
+    const available = existing.filter((c) => c.status === 'available');
+    const shortfall = requestedQty - available.length;
+    if (shortfall > 0) {
+      const fresh = await qrCodeRepository.generateBatch(selected.id, shortfall);
+      available.push(...fresh);
+    }
+    labelCodes = available.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, requestedQty);
+  }
+  const qrDataUrls = await Promise.all(labelCodes.map((c) => generateQrDataUrl(c.code)));
 
   return (
     <div className="flex flex-col gap-6">
       <div className="no-print">
         <h1 className="font-display text-[1.3rem] font-medium text-text">Product labels</h1>
         <p className="text-[0.86rem] text-text-muted">
-          Generates a print-ready sheet: SKU, product name, barcode number in large clear text, and a real
-          scannable QR code, for each label. A Code 128 barcode symbol graphic still isn&apos;t rendered -
-          see the note at the bottom of this page for why.
+          Generates a print-ready sheet: SKU, product name, a unique code number in large clear text, and a
+          real scannable QR code, one of each per label. Every code is generated fresh and never repeats -
+          not even between two labels for the same product - so each sticker identifies one physical unit,
+          not the product type in general. A Code 128 barcode symbol graphic still isn&apos;t rendered - see
+          the note at the bottom of this page for why.
         </p>
       </div>
 
@@ -48,7 +83,6 @@ export default async function LabelsPage({
             {sortedProducts.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.sku} - {p.name}
-                {!p.barcode ? ' (no barcode set)' : ''}
               </option>
             ))}
           </select>
@@ -80,22 +114,12 @@ export default async function LabelsPage({
         </p>
       )}
 
-      {selected && !selected.barcode && (
-        <p className="no-print rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-[0.85rem] text-danger-text">
-          {selected.sku} has no barcode set - add one on the{' '}
-          <a href="/dashboard/products" className="underline">
-            product catalogue
-          </a>{' '}
-          first.
-        </p>
-      )}
-
-      {selected && selected.barcode && (
+      {selected && (
         <>
           <div className="no-print flex items-center justify-between rounded-2xl border border-accent/[0.14] bg-surface px-5 py-4">
             <div>
               <h2 className="font-display text-[1.05rem] font-medium text-text">
-                {requestedQty} label{requestedQty === 1 ? '' : 's'} - {selected.sku}
+                {labelCodes.length} label{labelCodes.length === 1 ? '' : 's'} - {selected.sku}
               </h2>
               <p className="text-[0.82rem] text-text-muted">{selected.name}</p>
             </div>
@@ -106,22 +130,20 @@ export default async function LabelsPage({
             className="grid gap-3"
             style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(64mm, 1fr))' }}
           >
-            {Array.from({ length: requestedQty }).map((_, i) => (
+            {labelCodes.map((qr, i) => (
               <div
-                key={i}
+                key={qr.id}
                 className="flex items-center gap-3 rounded-lg border border-accent/30 bg-white px-3 py-2.5 text-black print:break-inside-avoid"
                 style={{ minHeight: '30mm' }}
               >
-                {qrDataUrl && (
-                  // eslint-disable-next-line @next/next/no-img-element -- static data: URL, no next/image optimization to gain
-                  <img
-                    src={qrDataUrl}
-                    alt={`QR code for ${selected.barcode}`}
-                    width={72}
-                    height={72}
-                    className="shrink-0"
-                  />
-                )}
+                {/* eslint-disable-next-line @next/next/no-img-element -- static data: URL, no next/image optimization to gain */}
+                <img
+                  src={qrDataUrls[i]}
+                  alt={`QR code ${qr.code}`}
+                  width={72}
+                  height={72}
+                  className="shrink-0"
+                />
                 <div className="flex min-w-0 flex-1 flex-col justify-between self-stretch">
                   <div>
                     {/*
@@ -141,8 +163,8 @@ export default async function LabelsPage({
                     <div className="text-[0.95rem] font-bold leading-tight">{selected.sku}</div>
                     <div className="text-[0.78rem] leading-snug text-gray-700">{selected.name}</div>
                   </div>
-                  <div className="mt-2 border-t border-gray-300 pt-1.5 text-center font-mono text-[1.05rem] tracking-[0.15em]">
-                    {selected.barcode}
+                  <div className="mt-2 border-t border-gray-300 pt-1.5 text-center font-mono text-[0.8rem] tracking-[0.04em] break-all">
+                    {qr.code}
                   </div>
                 </div>
               </div>

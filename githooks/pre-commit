@@ -1,0 +1,11 @@
+#!/bin/sh
+# Bumps the app version on every commit and stages the two files it touches.
+# Tracked in the repo (githooks/, not .git/hooks/, which git never commits)
+# so every clone gets it - "prepare" in package.json points git at this
+# directory on `npm install`. See scripts/bump-version.mjs for the actual
+# bump logic; this file is deliberately just the plumbing around it.
+
+set -e
+
+node "$(git rev-parse --show-toplevel)/scripts/bump-version.mjs"
+git add package.json src/generated/version.ts

@@ -22,11 +22,12 @@ import { getSession } from '@/lib/auth';
 import {
   auditLogRepository,
   productRepository,
+  qrCodeRepository,
   stockLedgerRepository,
   stockMovementRepository,
   warehouseRepository,
 } from '@/lib/data';
-import { checkPermission, type Permission } from '@/lib/permissions';
+import { checkPermission, hasPermission, type Permission } from '@/lib/permissions';
 import { canSeeCosts } from '@/lib/costs';
 import type { Product } from '@/lib/domain/inventory';
 
@@ -95,6 +96,37 @@ export interface ScanResult {
    * flag to focus that field directly instead.
    */
   needsUnitCost: boolean;
+  /**
+   * True only when the scanned code matched a real, generated
+   * ProductQrCode that had already been flipped to 'used' by an earlier
+   * scan - Cobro's actual duplicate-scan guard. Distinct from `notFound`:
+   * the code is real, it just can't be counted again. The UI uses this to
+   * show "already scanned" rather than "not a recognised product", which
+   * would send the operator looking for a barcode problem that isn't there.
+   */
+  alreadyUsed: boolean;
+  /**
+   * True only when `expectedProductId` was passed and the code resolved to
+   * a DIFFERENT product. The code itself is left untouched in this case -
+   * still 'available' if it was a per-unit row - specifically so a mis-scan
+   * while counting one item never consumes some other product's label.
+   */
+  wrongProduct: boolean;
+  /**
+   * How many of this product's codes are still 'available' AFTER this
+   * lookup. The counting screen turns this into "3 of 10" by adding back
+   * the ones it has already consumed itself - see `expectedTotal` in
+   * scan-movement.tsx. Zero for a legacy barcode, which has no pool.
+   */
+  availableQrCount: number;
+  /**
+   * Set only when this lookup consumed a per-unit QR code (flipped it to
+   * 'used'). The caller keeps it so an over-scan correction (Remove 1) can
+   * release the exact same code back to 'available' via `releaseQrCodeAction`
+   * - never any other row, and never the shared legacy `product.barcode`,
+   * which isn't a generated row and has nothing to release.
+   */
+  qrCodeId: string | null;
 }
 
 /**
@@ -107,8 +139,25 @@ function normaliseScan(raw: string): string {
   return raw.replace(/[\r\n\t]/g, '').trim();
 }
 
-function failure(message: string, barcode = '', extra: Partial<Pick<ScanResult, 'notFound' | 'needsUnitCost'>> = {}): ScanResult {
-  return { ok: false, message, barcode, product: null, posted: null, notFound: false, needsUnitCost: false, ...extra };
+function failure(
+  message: string,
+  barcode = '',
+  extra: Partial<Pick<ScanResult, 'notFound' | 'needsUnitCost' | 'alreadyUsed' | 'wrongProduct'>> = {}
+): ScanResult {
+  return {
+    ok: false,
+    message,
+    barcode,
+    product: null,
+    posted: null,
+    notFound: false,
+    needsUnitCost: false,
+    alreadyUsed: false,
+    wrongProduct: false,
+    availableQrCount: 0,
+    qrCodeId: null,
+    ...extra,
+  };
 }
 
 /**
@@ -168,19 +217,92 @@ async function buildProductView(product: Product): Promise<ScanProductView> {
   };
 }
 
-/** Resolve a scanned barcode to a product and its stock, without posting anything. */
-export async function lookupBarcodeAction(rawBarcode: string): Promise<ScanResult> {
+/**
+ * Resolve a scanned code to a product and its stock, without posting
+ * anything.
+ *
+ * Two kinds of code can arrive here, and they behave differently on
+ * purpose:
+ *
+ *   - A product's legacy `barcode` (one shared string per product, set on
+ *     the catalogue) - matches every time it's scanned, same as always.
+ *     This is what keeps every product seeded before per-unit QR codes
+ *     existed still scannable.
+ *   - A generated `ProductQrCode.code` (one row per physical label, never
+ *     reused) - matches only ONCE. The instant it resolves here it is
+ *     flipped to 'used' (see `qrCodeRepository.markUsed`), which is what
+ *     makes scanning the same sticker a second time fail with `alreadyUsed`
+ *     rather than silently counting the same unit twice. Scan-movement's
+ *     counting screen relies on exactly this: each further scan while
+ *     counting calls back into this same function, so a genuine second unit
+ *     (a different code) keeps working while an accidental re-scan of the
+ *     first sticker does not.
+ *
+ * `expectedProductId` is passed by the counting screen (never by the first,
+ * identifying scan - nothing is pinned yet there). When the code resolves
+ * to some OTHER product, the code is left exactly as it was - a per-unit
+ * row is NOT marked used - and the result comes back as `wrongProduct`
+ * instead of `ok`. Without that guard, mis-scanning a different product's
+ * label while counting this one would burn a real code that product still
+ * needs.
+ */
+export async function lookupBarcodeAction(rawBarcode: string, expectedProductId?: string): Promise<ScanResult> {
   const session = await getSession();
   if (!session) return failure('Your session has expired. Please sign in again.');
 
   const barcode = normaliseScan(rawBarcode);
   if (!barcode) return failure('Nothing was scanned.');
 
-  const product = await productRepository.getByBarcode(barcode);
-  if (!product) {
-    return { ok: false, message: `No product matches barcode ${barcode}.`, barcode, product: null, posted: null, notFound: true, needsUnitCost: false };
+  const legacyProduct = await productRepository.getByBarcode(barcode);
+  if (legacyProduct) {
+    if (expectedProductId && legacyProduct.id !== expectedProductId) {
+      return { ...failure('That code belongs to a different product.', barcode), wrongProduct: true };
+    }
+    const view = await buildProductView(legacyProduct);
+    return {
+      ok: true,
+      message: `${legacyProduct.sku} - ${legacyProduct.name}`,
+      barcode,
+      product: view,
+      posted: null,
+      notFound: false,
+      needsUnitCost: false,
+      alreadyUsed: false,
+      wrongProduct: false,
+      availableQrCount: await qrCodeRepository.countAvailable(legacyProduct.id),
+      qrCodeId: null,
+    };
   }
 
+  const qrCode = await qrCodeRepository.getByCode(barcode);
+  if (!qrCode) {
+    return { ...failure(`No product matches barcode ${barcode}.`, barcode), notFound: true };
+  }
+  if (qrCode.status === 'used') {
+    return {
+      // Short and calm on purpose. This is the single most common thing to
+      // happen while counting - a sticker read twice - and it costs nothing:
+      // the count simply doesn't move. The old wording ran to two sentences
+      // and sent the operator off to find an admin, which made a non-event
+      // read like a fault.
+      ...failure('Already scanned.', barcode),
+      alreadyUsed: true,
+    };
+  }
+  if (expectedProductId && qrCode.productId !== expectedProductId) {
+    // Left 'available' on purpose - see the doc comment above.
+    return { ...failure('That code belongs to a different product.', barcode), wrongProduct: true };
+  }
+
+  const product = await productRepository.getById(qrCode.productId);
+  if (!product) {
+    // The product behind this code was deleted after the code was
+    // generated - not a real scenario today (products aren't deletable),
+    // but a code pointing nowhere should still fail cleanly rather than throw.
+    return { ...failure(`No product matches barcode ${barcode}.`, barcode), notFound: true };
+  }
+
+  await qrCodeRepository.markUsed(qrCode.code);
   const view = await buildProductView(product);
   return {
     ok: true,
@@ -190,7 +312,65 @@ export async function lookupBarcodeAction(rawBarcode: string): Promise<ScanResul
     posted: null,
     notFound: false,
     needsUnitCost: false,
+    alreadyUsed: false,
+    wrongProduct: false,
+    availableQrCount: await qrCodeRepository.countAvailable(product.id),
+    qrCodeId: qrCode.id,
   };
+}
+
+/**
+ * Live "does this code exist yet?" check for the Code number field, run as
+ * the operator types rather than only on submit.
+ *
+ * Purely advisory - it decides a border colour, nothing else, and never
+ * consumes a code the way `lookupBarcodeAction` does. That separation is
+ * the point: typing the first six characters of a real code must not burn
+ * it, so validation and consumption cannot be the same call.
+ *
+ * `expectedProductId` narrows it to the item being counted, so a code
+ * belonging to some other product reads as "not right yet" rather than
+ * turning green a moment before being refused.
+ */
+export async function checkCodeAction(
+  rawCode: string,
+  expectedProductId?: string
+): Promise<{ valid: boolean }> {
+  const session = await getSession();
+  if (!session) return { valid: false };
+
+  const code = normaliseScan(rawCode);
+  if (!code) return { valid: false };
+
+  const legacyProduct = await productRepository.getByBarcode(code);
+  if (legacyProduct) {
+    return { valid: !expectedProductId || legacyProduct.id === expectedProductId };
+  }
+
+  const qrCode = await qrCodeRepository.getByCode(code);
+  if (!qrCode) return { valid: false };
+  // An already-used code is a real code, but not one this field can accept -
+  // green would be a promise the next Enter press won't keep.
+  if (qrCode.status === 'used') return { valid: false };
+  return { valid: !expectedProductId || qrCode.productId === expectedProductId };
+}
+
+/**
+ * Compensating action for an over-scan correction: releases one per-unit
+ * code back to 'available' so it can genuinely be scanned again. Called
+ * only from "Remove 1" in scan-movement.tsx, and only with a `qrCodeId`
+ * that lookup itself returned - never with an arbitrary id, since nothing
+ * else in the UI has one to offer.
+ */
+export async function releaseQrCodeAction(code: string): Promise<{ ok: boolean; message: string | null }> {
+  const session = await getSession();
+  if (!session) return { ok: false, message: 'Your session has expired. Please sign in again.' };
+  try {
+    await qrCodeRepository.markAvailable(code);
+    return { ok: true, message: null };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : 'Could not release that QR code.' };
+  }
 }
 
 export interface PostScanInput {
@@ -229,9 +409,16 @@ export async function postScanAction(input: PostScanInput): Promise<ScanResult> 
     return failure('Quantity per scan must be a positive number.', barcode);
   }
 
+  // Scan station (this action) intentionally still resolves legacy
+  // `product.barcode` only, not per-unit ProductQrCode rows: it posts a real
+  // movement on every single scan with no counting/undo step first, so
+  // there's no natural place to release a consumed code if the operator
+  // scans the wrong item. lookupBarcodeAction (the Overview scan/count
+  // dialog, which does have that undo step via Remove 1) is where per-unit
+  // codes are actually consumed - see its doc comment.
   const product = await productRepository.getByBarcode(barcode);
   if (!product) {
-    return { ok: false, message: `No product matches barcode ${barcode}.`, barcode, product: null, posted: null, notFound: true, needsUnitCost: false };
+    return { ...failure(`No product matches barcode ${barcode}.`, barcode), notFound: true };
   }
 
   const warehouse = await warehouseRepository.getById(input.warehouseId);
@@ -239,20 +426,39 @@ export async function postScanAction(input: PostScanInput): Promise<ScanResult> 
 
   const existing = await stockLedgerRepository.get(product.id, warehouse.id);
 
+  /*
+    Setting unit cost is Admin-only (`manage_pricing`) — this is the actual
+    security boundary the mobile-repair UI change (scan-movement.tsx) relies
+    on; that component only ever renders/enables the field for a caller who
+    already holds this permission, but a forged request could send a
+    `unitCost` regardless of what the UI showed, so `input.unitCost` below
+    is trusted ONLY once `canEditUnitCost` is confirmed here. Everyone else's
+    supplied figure — if any arrived at all — is ignored outright, same
+    fallback as when nothing was typed: the location's existing
+    weighted-average cost, never the caller's own number.
+  */
+  const canEditUnitCost = await hasPermission(session, 'manage_pricing');
+
   let unitCost: number;
   if (input.direction === 'in') {
     const supplied = Number(input.unitCost);
-    if (Number.isFinite(supplied) && supplied > 0) {
+    if (canEditUnitCost && Number.isFinite(supplied) && supplied > 0) {
       unitCost = supplied;
     } else if (existing && existing.weightedAverageCost > 0) {
-      // No cost typed — carry the location's current weighted-average cost so
-      // the receipt doesn't silently value this stock at zero.
+      // No cost typed (or supplied by someone not permitted to set one) —
+      // carry the location's current weighted-average cost so the receipt
+      // doesn't silently value this stock at zero.
       unitCost = existing.weightedAverageCost;
-    } else {
+    } else if (canEditUnitCost) {
       return failure(
         `${product.sku} has no stock at ${warehouse.code} yet, so there's no weighted-average cost to fall back on - enter a unit cost before scanning it in.`,
         barcode,
         { needsUnitCost: true }
+      );
+    } else {
+      return failure(
+        `${product.sku} has no stock at ${warehouse.code} yet, so there's no weighted-average cost to fall back on, and only an administrator can set one. Ask an administrator to record this receipt.`,
+        barcode
       );
     }
   } else {
@@ -321,6 +527,10 @@ export async function postScanAction(input: PostScanInput): Promise<ScanResult> 
       product: await buildProductView(product),
       notFound: false,
       needsUnitCost: false,
+      alreadyUsed: false,
+      wrongProduct: false,
+      availableQrCount: 0,
+      qrCodeId: null,
       posted: {
         movementId: movement.id,
         direction: input.direction,

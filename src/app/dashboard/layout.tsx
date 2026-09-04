@@ -3,35 +3,57 @@ import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth';
 import { isUsingMockData, roleRepository } from '@/lib/data';
+import { hasPermission } from '@/lib/permissions';
 import { signOutAction } from '@/app/dashboard/actions';
 import { NavLink } from '@/app/dashboard/nav-link';
 import { ThemeToggle } from '@/components/theme-toggle';
 
+/**
+ * `adminOnly` items are gated on `manage_catalogue` - the same permission
+ * their own pages re-check server-side (labels/page.tsx, products/page.tsx),
+ * so hiding the link here is a convenience, not the actual enforcement; a
+ * non-admin who guesses the URL still gets redirected there, not a page
+ * that half-works.
+ *
+ * Product labels sits directly under Product catalogue because it only
+ * makes sense as its continuation - you pick a product there, you print its
+ * codes here - and the two share the same admin gate, so they appear and
+ * disappear together as one pair rather than leaving a lone orphan link.
+ */
 const NAV_ITEMS = [
-  { href: '/dashboard', label: 'Overview' },
-  { href: '/dashboard/products', label: 'Product catalogue' },
-  { href: '/dashboard/bom', label: 'Bill of materials' },
-  { href: '/dashboard/purchase-orders', label: 'Purchase orders' },
-  { href: '/dashboard/receiving', label: 'Goods receiving' },
-  { href: '/dashboard/suppliers', label: 'Suppliers' },
-  { href: '/dashboard/transfers', label: 'Transfers' },
-  { href: '/dashboard/adjustments', label: 'Write-offs & adjustments' },
-  { href: '/dashboard/sales', label: 'Requisitions' },
-  { href: '/dashboard/customers', label: 'Departments' },
-  { href: '/dashboard/reports', label: 'Dashboards & reports' },
-  { href: '/dashboard/scan', label: 'Barcode / QR scan' },
-  { href: '/dashboard/labels', label: 'Product labels' },
-  { href: '/dashboard/audit-log', label: 'Audit log' },
-  { href: '/dashboard/security', label: 'Security (2FA)' },
+  { href: '/dashboard', label: 'Overview', adminOnly: false },
+  { href: '/dashboard/products', label: 'Product catalogue', adminOnly: true },
+  { href: '/dashboard/labels', label: 'Product labels', adminOnly: true },
+  { href: '/dashboard/bom', label: 'Bill of materials', adminOnly: false },
+  { href: '/dashboard/purchase-orders', label: 'Purchase orders', adminOnly: false },
+  { href: '/dashboard/receiving', label: 'Goods receiving', adminOnly: false },
+  { href: '/dashboard/suppliers', label: 'Suppliers', adminOnly: false },
+  { href: '/dashboard/transfers', label: 'Transfers', adminOnly: false },
+  { href: '/dashboard/adjustments', label: 'Write-offs & adjustments', adminOnly: false },
+  { href: '/dashboard/sales', label: 'Requisitions', adminOnly: false },
+  { href: '/dashboard/customers', label: 'Departments', adminOnly: false },
+  { href: '/dashboard/reports', label: 'Dashboards & reports', adminOnly: false },
+  { href: '/dashboard/scan', label: 'Barcode / QR scan', adminOnly: false },
+  { href: '/dashboard/audit-log', label: 'Audit log', adminOnly: false },
+  { href: '/dashboard/security', label: 'Security (2FA)', adminOnly: false },
 ];
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
   const session = await getSession();
   if (!session) redirect('/login');
   const role = await roleRepository.getById(session.roleId);
+  const canManageCatalogue = await hasPermission(session, 'manage_catalogue');
+  const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || canManageCatalogue);
 
   return (
-    <div className="flex min-h-screen">
+    /*
+      `flex-1`, not `min-h-screen`: the body is a flex column holding this
+      shell and the version footer (see components/version-badge.tsx), so
+      claiming a full viewport height here would push the footer below the
+      fold on every page. Stretching to fill whatever is left instead keeps
+      the sidebar full-height and the footer on screen.
+    */
+    <div className="flex flex-1">
       {/* CSS-only mobile nav toggle - no client JS needed to open/close the drawer. */}
       <input type="checkbox" id="mobile-nav-toggle" className="peer/nav hidden" />
 
@@ -83,7 +105,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
         <ThemeToggle className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-accent/50 bg-surface-2 px-3 py-2.5 text-[0.86rem] font-bold text-accent-strong transition-colors hover:border-accent hover:bg-accent/10" />
 
         <nav className="flex flex-1 flex-col gap-0.5">
-          {NAV_ITEMS.map((item) => (
+          {visibleNavItems.map((item) => (
             <NavLink key={item.href} href={item.href}>
               {item.label}
             </NavLink>

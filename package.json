@@ -1,12 +1,13 @@
 {
   "name": "cobro-ims",
-  "version": "0.17.2",
+  "version": "0.17.5",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "prepare": "git config core.hooksPath githooks || true"
   },
   "dependencies": {
     "jsqr": "^1.4.0",
